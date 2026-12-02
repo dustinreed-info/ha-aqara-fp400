@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from matter_server.common.models import APICommand, EventType, MatterNodeEvent, MatterSoftwareVersion, UpdateSource
 import pytest
@@ -28,9 +29,28 @@ TARGETS_EXPIRE_S = 30  # const.TARGETS_EXPIRE_S
 ZONE_MASK = bytes(9) + bytes([0xC0]) + bytes(30)
 
 
+ARCHIVE_LISTING = (
+    "https://api.github.com/repos/absent42/Aqara-Firmware-Archive/contents/Spatial%20Multi-Sensor%20FP400/"
+    "aqara.matter.4447_8201"
+)
+ARCHIVE_RAW = (
+    "https://raw.githubusercontent.com/absent42/Aqara-Firmware-Archive/main/Spatial%20Multi-Sensor%20FP400/"
+    "aqara.matter.4447_8201"
+)
+
+
+def _serve_archive(aioclient_mock, *versions: str) -> None:
+    """The archive's FP400 folder with these version folders (contents served by the tests that need them)."""
+    aioclient_mock.get(
+        ARCHIVE_LISTING,
+        json=[{"name": "model.json", "type": "file"}] + [{"name": v, "type": "dir"} for v in versions],
+    )
+
+
 @pytest.fixture
-async def fp400(hass: HomeAssistant, matter_client: MagicMock, enable_custom_integrations: None):
+async def fp400(hass: HomeAssistant, aioclient_mock, matter_client: MagicMock, enable_custom_integrations: None):
     """Matter integration with the FP400 fixture + the custom integration."""
+    _serve_archive(aioclient_mock, "1.1.9.6", "1.2.0.0")
     node = await setup_integration_with_node_fixture(
         hass,
         "aqara_presence_fp400",
@@ -946,7 +966,6 @@ def fake_firmware(fp400):
     firmware = _firmware_module()
     fake = firmware.Firmware(
         version="1.2.0.0",
-        software_version=1200,
         file_name="fp400.ota",
         size=len(FAKE_IMAGE),
         sha256=hashlib.sha256(FAKE_IMAGE).hexdigest(),
@@ -957,13 +976,13 @@ def fake_firmware(fp400):
         yield fake
 
 
-def _stored(pid: int = 0x2009, version: int = 1200) -> MatterSoftwareVersion:
+def _stored(pid: int = 0x2009, version: int = 1200, version_string: str = "1.2.0.0") -> MatterSoftwareVersion:
     """What the Matter server answers to an upload."""
     return MatterSoftwareVersion(
         vid=0x115F,
         pid=pid,
         software_version=version,
-        software_version_string="1.2.0.0",
+        software_version_string=version_string,
         firmware_information=None,
         min_applicable_software_version=0,
         max_applicable_software_version=version - 1,
@@ -974,7 +993,7 @@ def _stored(pid: int = 0x2009, version: int = 1200) -> MatterSoftwareVersion:
 
 async def test_firmware_offered(hass: HomeAssistant, matter_client: MagicMock, fp400, hass_ws_client) -> None:
     """The newest known firmware is offered to an older device and not to one that runs it or newer."""
-    latest = _firmware_module().latest_firmware()
+    latest = max(_firmware_module().FIRMWARE, key=lambda firmware: firmware.version_tuple)
     assert latest.url.startswith("https://cdn.aqara.com/")
 
     await _set_installed(hass, matter_client, fp400, 1196, "1.1.9.6")
@@ -989,13 +1008,13 @@ async def test_firmware_offered(hass: HomeAssistant, matter_client: MagicMock, f
     result = await client.receive_json()
     assert result["result"] == latest.release_notes
 
-    await _set_installed(hass, matter_client, fp400, latest.software_version, latest.version)
+    await _set_installed(hass, matter_client, fp400, 1200, latest.version)
     state = hass.states.get(FIRMWARE_ENTITY)
     assert state.state == "off"
     assert state.attributes["latest_version"] == latest.version
 
     # newer than any known image (e.g. installed with the Aqara app): nothing to offer
-    await _set_installed(hass, matter_client, fp400, latest.software_version + 6, "9.9.9.9")
+    await _set_installed(hass, matter_client, fp400, 9999, "9.9.9.9")
     state = hass.states.get(FIRMWARE_ENTITY)
     assert state.state == "off"
     assert state.attributes["latest_version"] == "9.9.9.9"
@@ -1080,3 +1099,118 @@ async def test_firmware_install_failures(
     with pytest.raises(HomeAssistantError, match="not ready to install"):
         await install()
     assert hass.states.get(FIRMWARE_ENTITY).attributes["in_progress"] is False
+
+
+async def _check_for_firmware(hass: HomeAssistant) -> None:
+    """What "Check for updates" does: update the update entities."""
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.services.async_call("homeassistant", "update_entity", {"entity_id": FIRMWARE_ENTITY}, blocking=True)
+    await hass.async_block_till_done()
+
+
+def _serve_archive_version(aioclient_mock, version: str, data: bytes, file_name: str | None = None) -> str:
+    """One version folder of the archive (an .ota file and release.json); returns the file name."""
+    md5 = hashlib.md5(data).hexdigest()
+    file_name = (
+        file_name or f"20261128093000_rel_enc_ota_app_smi_aqara.matter.4447_8201_{version}_202611280100_{md5[:6]}.ota"
+    )
+    aioclient_mock.get(
+        f"{ARCHIVE_LISTING}/{version}",
+        json=[{"name": file_name, "type": "file"}, {"name": "release.json", "type": "file"}],
+    )
+    aioclient_mock.get(
+        f"{ARCHIVE_RAW}/{version}/release.json",
+        json={
+            "model": "aqara.matter.4447_8201",
+            "firmwareVersion": version,
+            "firmwareMD5": md5,
+            "fileSize": len(data),
+            "releaseNotes": "1. Accepts every fabric vendor ID<br>2. Fixed known issues",
+            "releaseDate": "2026-11-28",
+        },
+    )
+    return file_name
+
+
+async def test_firmware_found_in_archive(
+    hass: HomeAssistant, aioclient_mock, matter_client: MagicMock, fp400, hass_ws_client
+) -> None:
+    """A version the archive lists after setup is offered at the next check and installs from Aqara's CDN."""
+    await _set_installed(hass, matter_client, fp400, 1200, "1.2.0.0")
+    await _push_attribute(hass, matter_client, fp400, "0/42/1", True)
+    assert hass.states.get(FIRMWARE_ENTITY).state == "off"
+
+    # Aqara releases 1.2.0.6 and the archive lists it; the 12-hour check picks it up
+    aioclient_mock.clear_requests()
+    _serve_archive(aioclient_mock, "1.1.9.6", "1.2.0.0", "1.2.0.6")
+    file_name = _serve_archive_version(aioclient_mock, "1.2.0.6", FAKE_IMAGE)
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=12, seconds=1))
+    await hass.async_block_till_done()
+    state = hass.states.get(FIRMWARE_ENTITY)
+    assert state.state == "on"
+    assert state.attributes["latest_version"] == "1.2.0.6"
+    assert "Aqara Firmware Archive" in state.attributes["release_summary"]
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "update/release_notes", "entity_id": FIRMWARE_ENTITY})
+    result = await client.receive_json()
+    assert result["result"] == "Released 2026-11-28.\n\n- Accepts every fabric vendor ID\n- Fixed known issues"
+
+    # the file comes from Aqara's CDN, never from the archive
+    cdn = (
+        f"https://cdn.aqara.com/cdn/opencloud-product/mainland/product-firmware/prd/aqara.matter.4447_8201/{file_name}"
+    )
+    aioclient_mock.get(cdn, content=FAKE_IMAGE)
+    matter_client.upload_ota_file = AsyncMock(return_value=_stored(version=1206, version_string="1.2.0.6"))
+    matter_client.update_node = AsyncMock()
+    await hass.services.async_call("update", "install", {"entity_id": FIRMWARE_ENTITY}, blocking=True)
+    matter_client.upload_ota_file.assert_awaited_once_with(FAKE_IMAGE)
+    matter_client.update_node.assert_awaited_once_with(node_id=fp400.node_id, software_version=1206)
+    downloads = [str(call[1]) for call in aioclient_mock.mock_calls if str(call[1]).endswith(".ota")]
+    assert downloads == [cdn]
+
+
+async def test_firmware_archive_problems(
+    hass: HomeAssistant, aioclient_mock, matter_client: MagicMock, fp400, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unreachable archive or an inconsistent entry leaves the built-in firmware on offer."""
+    from homeassistant.exceptions import HomeAssistantError
+
+    await _set_installed(hass, matter_client, fp400, 1196, "1.1.9.6")
+    await _push_attribute(hass, matter_client, fp400, "0/42/1", True)
+    built_in = max(_firmware_module().FIRMWARE, key=lambda firmware: firmware.version_tuple).version
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(ARCHIVE_LISTING, status=403)  # e.g. GitHub's rate limit
+    await _check_for_firmware(hass)
+    await _check_for_firmware(hass)
+    assert hass.states.get(FIRMWARE_ENTITY).attributes["latest_version"] == built_in
+    assert caplog.text.count("Could not check the Aqara Firmware Archive") == 1
+
+    # the file name does not carry the MD5 the archive gives for it: ignored
+    aioclient_mock.clear_requests()
+    _serve_archive(aioclient_mock, "1.2.0.0", "1.2.0.6")
+    _serve_archive_version(
+        aioclient_mock,
+        "1.2.0.6",
+        FAKE_IMAGE,
+        file_name="20261128093000_rel_enc_ota_app_smi_aqara.matter.4447_8201_1.2.0.6_202611280100_000000.ota",
+    )
+    await _check_for_firmware(hass)
+    assert hass.states.get(FIRMWARE_ENTITY).attributes["latest_version"] == built_in
+    assert "in an unexpected form" in caplog.text
+    assert "can be checked again" in caplog.text
+
+    # a valid entry whose download does not match the archive's MD5 is not installed
+    aioclient_mock.clear_requests()
+    _serve_archive(aioclient_mock, "1.2.0.0", "1.2.0.6")
+    file_name = _serve_archive_version(aioclient_mock, "1.2.0.6", FAKE_IMAGE)
+    await _check_for_firmware(hass)
+    assert hass.states.get(FIRMWARE_ENTITY).attributes["latest_version"] == "1.2.0.6"
+    aioclient_mock.get(
+        f"https://cdn.aqara.com/cdn/opencloud-product/mainland/product-firmware/prd/aqara.matter.4447_8201/{file_name}",
+        content=bytes(len(FAKE_IMAGE)),
+    )
+    matter_client.upload_ota_file = AsyncMock()
+    with pytest.raises(HomeAssistantError, match="not the expected one"):
+        await hass.services.async_call("update", "install", {"entity_id": FIRMWARE_ENTITY}, blocking=True)
+    matter_client.upload_ota_file.assert_not_awaited()

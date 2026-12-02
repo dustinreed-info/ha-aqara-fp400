@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from functools import partial
 from typing import Any
 
@@ -19,25 +20,28 @@ from .const import (
     LOGGER,
     OTA_STATE_DOWNLOADING,
     OTA_STATE_IDLE,
-    PATH_SOFTWARE_VERSION,
     PATH_SOFTWARE_VERSION_STRING,
     PATH_UPDATE_POSSIBLE,
     PATH_UPDATE_STATE,
     PATH_UPDATE_STATE_PROGRESS,
 )
 from .entity import FP400Entity
-from .firmware import async_install_firmware, latest_firmware
+from .firmware import FirmwareCatalog, async_install_firmware, parse_version
 from .node import FP400Node
+
+# How often the community archive is checked for new firmware (also on "Check for updates").
+SCAN_INTERVAL = timedelta(hours=12)
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: FP400ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    """Create the firmware update entity for every node."""
+    """Create the firmware update entity for every node; they share one firmware catalog."""
+    catalog = FirmwareCatalog(hass)
 
     @callback
     def _add(fp: FP400Node) -> None:
-        async_add_entities([FirmwareUpdate(fp)])
+        async_add_entities([FirmwareUpdate(fp, catalog)])
 
     for fp in entry.runtime_data.nodes.values():
         _add(fp)
@@ -48,18 +52,16 @@ class FirmwareUpdate(FP400Entity, UpdateEntity):
     """The newest known FP400 firmware, installed over Matter OTA."""
 
     _attr_device_class = UpdateDeviceClass.FIRMWARE
+    _attr_should_poll = True  # the firmware check; device state still arrives pushed
     _attr_entity_category = EntityCategory.CONFIG
     _attr_supported_features = (
         UpdateEntityFeature.INSTALL | UpdateEntityFeature.PROGRESS | UpdateEntityFeature.RELEASE_NOTES
     )
     _attr_title = "Aqara FP400 firmware"
-    _attr_release_summary = (
-        "Downloaded from Aqara's CDN and installed through the Matter server. The transfer over Thread can take "
-        "a while; keep the sensor powered until it has restarted."
-    )
 
-    def __init__(self, fp: FP400Node) -> None:
+    def __init__(self, fp: FP400Node, catalog: FirmwareCatalog) -> None:
         super().__init__(fp, "firmware")
+        self._catalog = catalog
         self._preparing = False  # downloading the image and handing it to the Matter server
 
     def _root(self, path: str) -> Any:
@@ -74,11 +76,20 @@ class FirmwareUpdate(FP400Entity, UpdateEntity):
     @property
     def latest_version(self) -> str | None:
         """The newest known firmware, or the installed one when the device already runs it or newer."""
-        firmware = latest_firmware()
-        installed = self._root(PATH_SOFTWARE_VERSION)
-        if not isinstance(installed, int) or installed >= firmware.software_version:
+        firmware = self._catalog.latest
+        installed = parse_version(self.installed_version)
+        if installed is None or installed >= firmware.version_tuple:
             return self.installed_version
         return firmware.version
+
+    @property
+    def release_summary(self) -> str:
+        """Where the image comes from and what to expect."""
+        found = " Found in the community Aqara Firmware Archive." if self._catalog.latest.from_archive else ""
+        return (
+            f"Downloaded from Aqara's CDN and installed through the Matter server.{found} The transfer over "
+            "Thread can take a while; keep the sensor powered until it has restarted."
+        )
 
     @property
     def in_progress(self) -> bool:
@@ -94,13 +105,17 @@ class FirmwareUpdate(FP400Entity, UpdateEntity):
             return progress
         return None
 
+    async def async_update(self) -> None:
+        """Look for newer firmware in the community archive."""
+        await self._catalog.async_refresh()
+
     async def async_release_notes(self) -> str | None:
         """Aqara's release notes of the newest known firmware."""
-        return latest_firmware().release_notes
+        return self._catalog.latest.release_notes
 
     async def async_install(self, version: str | None, backup: bool, **kwargs: Any) -> None:
         """Download the newest known firmware and have the Matter server install it."""
-        firmware = latest_firmware()
+        firmware = self._catalog.latest
         if self.latest_version != firmware.version:
             raise HomeAssistantError(f"{self.fp.name} already runs firmware {self.installed_version}")
         if not self._root(PATH_UPDATE_POSSIBLE):
@@ -114,8 +129,9 @@ class FirmwareUpdate(FP400Entity, UpdateEntity):
             self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
-        """Follow the installed version and the device's OTA progress."""
+        """Follow the installed version and the device's OTA progress; check for new firmware once now."""
         await super().async_added_to_hass()
+        self.async_schedule_update_ha_state(force_refresh=True)
         for path in FIRMWARE_PATHS:
             self.async_on_remove(
                 self.fp.matter_client.subscribe_events(

@@ -85,7 +85,7 @@ any automations. Cards configured as `custom:aqara-fp400-zone-card` keep working
 | `switch.<name>_radar_live_tracking` | keeps the position stream alive (~7 updates/s while someone moves) |
 | `button.<name>_radar_start_background_learning` | starts the AI space background learning |
 | `button.<name>_radar_clear_zones` | removes all zones |
-| `update.<name>_radar_firmware` | newest known FP400 firmware, downloaded from Aqara's CDN and installed over Matter (see [Firmware updates](#firmware-updates)) |
+| `update.<name>_radar_firmware` | newest FP400 firmware (checked every 12 h), downloaded from Aqara's CDN and installed over Matter (see [Firmware updates](#firmware-updates)) |
 
 Zones themselves show up through the Matter integration as extra occupancy sensors (one child endpoint per zone) after
 a re-interview of the node — they are motion-triggered with the zone's own hold time.
@@ -97,9 +97,8 @@ just the radar *device* is refused while the FP400 is still on the Matter server
 
 Aqara does not publish FP400 firmware on the CSA DCL, so the Matter integration's own firmware entity always reports
 the sensor as up to date. `update.<name>_radar_firmware` fills that gap: it offers the newest FP400 Matter firmware
-this integration knows (currently **1.2.0.0**), downloads it from Aqara's CDN (no Aqara account needed), checks it
-against the size and SHA-256 pinned in `firmware.py`, stores it in the Matter server's OTA image store and starts the
-update there. The sensor then fetches the image over Matter like any other OTA update; the entity shows the download
+it knows, downloads it from Aqara's CDN (no Aqara account needed), checks its size and checksum, stores it in the
+Matter server's OTA image store and starts the update there. The sensor then fetches the image over Matter like any other OTA update; the entity shows the download
 progress the device reports. Over Thread that takes a while, so keep the sensor powered until it has restarted.
 
 It needs the OHF Matter Server 1.4.0 or newer with **test-net DCL enabled**, because the server only serves firmware
@@ -110,10 +109,14 @@ test certificates when commissioning, so you may want to turn it off again once 
 file is stored, the Matter integration's own firmware entity offers the same version too (marked as a local file);
 either one installs it.
 
-The CDN cannot be listed, so new versions are added to `firmware.py` by hand, taking the file name from the community
+New firmware is found automatically. Aqara's CDN cannot be listed, so every 12 hours (and on *Check for updates*) the
+entity looks in the community
 [Aqara Firmware Archive](https://github.com/absent42/Aqara-Firmware-Archive/tree/main/Spatial%20Multi-Sensor%20FP400)
-(`aqara.matter.4447_8201`). A sensor that already runs a newer version (for example from the Aqara app) is shown as up
-to date.
+(`aqara.matter.4447_8201`) for a newer version. It takes only the file name, size and MD5 from there; the file itself
+always comes from Aqara's CDN folder for the FP400 and must match both, and the file name must carry that model,
+version and MD5. The archive usually lists a release within a few days. When the archive cannot be reached, the
+built-in list in `firmware.py` (pinned to SHA-256; currently 1.2.0.0) is used. A sensor that already runs a newer
+version (for example from the Aqara app) is shown as up to date. Nothing is installed until you press Install.
 
 ## Services
 
