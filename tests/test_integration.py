@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import base64
 from datetime import timedelta
-from unittest.mock import MagicMock
+import hashlib
+import importlib
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
-from matter_server.common.models import APICommand, EventType, MatterNodeEvent
+from matter_server.common.models import APICommand, EventType, MatterNodeEvent, MatterSoftwareVersion, UpdateSource
 import pytest
 from tests.common import MockConfigEntry, async_fire_time_changed
 import voluptuous as vol
@@ -922,3 +924,159 @@ async def test_zone_occupancy_from_events(hass: HomeAssistant, matter_client: Ma
     await hass.async_block_till_done()
     assert hass.states.get(ZONE1_OCCUPANCY) is None
     assert hass.states.get("binary_sensor.aqara_spatial_multi_sensor_fp400_radar_zone_2_occupancy").state == "off"
+
+
+FIRMWARE_ENTITY = "update.aqara_spatial_multi_sensor_fp400_radar_firmware"
+FAKE_IMAGE = b"\x1e\xf1\xee\x1b" + bytes(60)  # stands in for the .ota file; only its size and hash are checked
+
+
+def _firmware_module():
+    """The integration's firmware module (importable once the custom integration is loaded)."""
+    return importlib.import_module("custom_components.aqara_fp400_matter.firmware")
+
+
+async def _set_installed(hass: HomeAssistant, matter_client: MagicMock, node, number: int, version: str) -> None:
+    await _push_attribute(hass, matter_client, node, "0/40/9", number)
+    await _push_attribute(hass, matter_client, node, "0/40/10", version)
+
+
+@pytest.fixture
+def fake_firmware(fp400):
+    """Swap the firmware list for one image whose bytes the tests serve."""
+    firmware = _firmware_module()
+    fake = firmware.Firmware(
+        version="1.2.0.0",
+        software_version=1200,
+        file_name="fp400.ota",
+        size=len(FAKE_IMAGE),
+        sha256=hashlib.sha256(FAKE_IMAGE).hexdigest(),
+        released="2026-10-19",
+        notes=("Better tracking",),
+    )
+    with patch.object(firmware, "FIRMWARE", (fake,)):
+        yield fake
+
+
+def _stored(pid: int = 0x2009, version: int = 1200) -> MatterSoftwareVersion:
+    """What the Matter server answers to an upload."""
+    return MatterSoftwareVersion(
+        vid=0x115F,
+        pid=pid,
+        software_version=version,
+        software_version_string="1.2.0.0",
+        firmware_information=None,
+        min_applicable_software_version=0,
+        max_applicable_software_version=version - 1,
+        release_notes_url=None,
+        update_source=UpdateSource.LOCAL,
+    )
+
+
+async def test_firmware_offered(hass: HomeAssistant, matter_client: MagicMock, fp400, hass_ws_client) -> None:
+    """The newest known firmware is offered to an older device and not to one that runs it or newer."""
+    latest = _firmware_module().latest_firmware()
+    assert latest.url.startswith("https://cdn.aqara.com/")
+
+    await _set_installed(hass, matter_client, fp400, 1196, "1.1.9.6")
+    state = hass.states.get(FIRMWARE_ENTITY)
+    assert state.state == "on"
+    assert state.attributes["installed_version"] == "1.1.9.6"
+    assert state.attributes["latest_version"] == latest.version
+    assert state.attributes["in_progress"] is False
+
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "update/release_notes", "entity_id": FIRMWARE_ENTITY})
+    result = await client.receive_json()
+    assert result["result"] == latest.release_notes
+
+    await _set_installed(hass, matter_client, fp400, latest.software_version, latest.version)
+    state = hass.states.get(FIRMWARE_ENTITY)
+    assert state.state == "off"
+    assert state.attributes["latest_version"] == latest.version
+
+    # newer than any known image (e.g. installed with the Aqara app): nothing to offer
+    await _set_installed(hass, matter_client, fp400, latest.software_version + 6, "9.9.9.9")
+    state = hass.states.get(FIRMWARE_ENTITY)
+    assert state.state == "off"
+    assert state.attributes["latest_version"] == "9.9.9.9"
+
+
+async def test_firmware_install(
+    hass: HomeAssistant, aioclient_mock, matter_client: MagicMock, fp400, fake_firmware
+) -> None:
+    """Install downloads the image, stores it in the Matter server and starts the update.
+
+    Progress then follows the device's OTA requestor.
+    """
+    await _set_installed(hass, matter_client, fp400, 1196, "1.1.9.6")
+    await _push_attribute(hass, matter_client, fp400, "0/42/1", True)
+    aioclient_mock.get(fake_firmware.url, content=FAKE_IMAGE)
+    matter_client.upload_ota_file = AsyncMock(return_value=_stored())
+    matter_client.update_node = AsyncMock(return_value=_stored())
+
+    await hass.services.async_call("update", "install", {"entity_id": FIRMWARE_ENTITY}, blocking=True)
+    matter_client.upload_ota_file.assert_awaited_once_with(FAKE_IMAGE)
+    matter_client.update_node.assert_awaited_once_with(node_id=fp400.node_id, software_version=1200)
+
+    await _push_attribute(hass, matter_client, fp400, "0/42/2", 4)  # downloading
+    await _push_attribute(hass, matter_client, fp400, "0/42/3", 40)
+    state = hass.states.get(FIRMWARE_ENTITY)
+    assert state.attributes["in_progress"] is True
+    assert state.attributes["update_percentage"] == 40
+    await _push_attribute(hass, matter_client, fp400, "0/42/2", 5)  # applying
+    assert hass.states.get(FIRMWARE_ENTITY).attributes["update_percentage"] is None
+    await _push_attribute(hass, matter_client, fp400, "0/42/2", 1)  # idle again
+    await _set_installed(hass, matter_client, fp400, 1200, "1.2.0.0")
+    state = hass.states.get(FIRMWARE_ENTITY)
+    assert state.attributes["in_progress"] is False
+    assert state.state == "off"
+
+
+async def test_firmware_install_failures(
+    hass: HomeAssistant, aioclient_mock, matter_client: MagicMock, fp400, fake_firmware
+) -> None:
+    """Each failure says what went wrong and stops before the device is touched."""
+    from homeassistant.exceptions import HomeAssistantError
+    from matter_server.client.exceptions import ServerVersionTooOld
+    from matter_server.common.errors import OtaUploadError
+
+    await _set_installed(hass, matter_client, fp400, 1196, "1.1.9.6")
+    await _push_attribute(hass, matter_client, fp400, "0/42/1", True)
+    matter_client.upload_ota_file = AsyncMock(return_value=_stored())
+    matter_client.update_node = AsyncMock()
+
+    async def install() -> None:
+        await hass.services.async_call("update", "install", {"entity_id": FIRMWARE_ENTITY}, blocking=True)
+
+    # a different file on the CDN: never uploaded
+    aioclient_mock.get(fake_firmware.url, content=FAKE_IMAGE + b"x")
+    with pytest.raises(HomeAssistantError, match="not the expected one"):
+        await install()
+    matter_client.upload_ota_file.assert_not_awaited()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(fake_firmware.url, status=404)
+    with pytest.raises(HomeAssistantError, match="Could not download firmware"):
+        await install()
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(fake_firmware.url, content=FAKE_IMAGE)
+    matter_client.upload_ota_file.side_effect = OtaUploadError("local images need test-net")
+    with pytest.raises(HomeAssistantError, match="enable_test_net_dcl"):
+        await install()
+
+    matter_client.upload_ota_file.side_effect = ServerVersionTooOld("schema 12")
+    with pytest.raises(HomeAssistantError, match="needs the OHF Matter Server"):
+        await install()
+
+    # the server read another product from the file
+    matter_client.upload_ota_file.side_effect = None
+    matter_client.upload_ota_file.return_value = _stored(pid=0x2006)
+    with pytest.raises(HomeAssistantError, match="expected the FP400's"):
+        await install()
+    matter_client.update_node.assert_not_awaited()
+
+    await _push_attribute(hass, matter_client, fp400, "0/42/1", False)
+    with pytest.raises(HomeAssistantError, match="not ready to install"):
+        await install()
+    assert hass.states.get(FIRMWARE_ENTITY).attributes["in_progress"] is False

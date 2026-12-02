@@ -56,6 +56,7 @@ PLATFORMS = [
     Platform.BUTTON,
     Platform.SELECT,
     Platform.NUMBER,
+    Platform.UPDATE,
 ]
 SIGNAL_NEW_NODE = f"{DOMAIN}_new_node"
 CARD_URL = f"/{DOMAIN}/aqara-fp400-zone-card.js"

@@ -76,6 +76,23 @@ EVENT_MOTION_DETECTED = 0
 
 SENSOR_ENDPOINT = 1
 
+# Root endpoint attributes the firmware update entity reads: Basic Information (0x28) and
+# OTA Software Update Requestor (0x2A).
+PATH_SOFTWARE_VERSION = "0/40/9"
+PATH_SOFTWARE_VERSION_STRING = "0/40/10"
+PATH_UPDATE_POSSIBLE = "0/42/1"
+PATH_UPDATE_STATE = "0/42/2"
+PATH_UPDATE_STATE_PROGRESS = "0/42/3"
+FIRMWARE_PATHS = (
+    PATH_SOFTWARE_VERSION,
+    PATH_SOFTWARE_VERSION_STRING,
+    PATH_UPDATE_POSSIBLE,
+    PATH_UPDATE_STATE,
+    PATH_UPDATE_STATE_PROGRESS,
+)
+OTA_STATE_IDLE = 1  # UpdateStateEnum; 2-8 are querying, downloading, applying and their delays
+OTA_STATE_DOWNLOADING = 4
+
 # Attributes on the sensor endpoint whose pushed updates the node reacts to. The Matter client
 # hands subscribers only the new value, so each path gets its own subscription.
 WATCHED_ATTRIBUTES: tuple[tuple[int, int], ...] = (

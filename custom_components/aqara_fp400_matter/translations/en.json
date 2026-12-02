@@ -151,6 +151,11 @@
       "zone_occupancy": {
         "name": "Zone {id} occupancy"
       }
+    },
+    "update": {
+      "firmware": {
+        "name": "Firmware"
+      }
     }
   },
   "services": {
