@@ -1062,7 +1062,7 @@ async def test_firmware_install_failures(
     aioclient_mock.clear_requests()
     aioclient_mock.get(fake_firmware.url, content=FAKE_IMAGE)
     matter_client.upload_ota_file.side_effect = OtaUploadError("local images need test-net")
-    with pytest.raises(HomeAssistantError, match="enable_test_net_dcl"):
+    with pytest.raises(HomeAssistantError, match="ENABLE_TEST_NET_DCL=true on a matterjs-server Docker container"):
         await install()
 
     matter_client.upload_ota_file.side_effect = ServerVersionTooOld("schema 12")

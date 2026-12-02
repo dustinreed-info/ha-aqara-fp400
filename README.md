@@ -103,8 +103,10 @@ update there. The sensor then fetches the image over Matter like any other OTA u
 progress the device reports. Over Thread that takes a while, so keep the sensor powered until it has restarted.
 
 It needs the OHF Matter Server 1.4.0 or newer with **test-net DCL enabled**, because the server only serves firmware
-files to devices with that option on: turn on `enable_test_net_dcl` in the Matter Server add-on's configuration (or
-start a standalone server with `--enable-test-net-dcl`). Without it, Install fails with a message saying so. Once the
+files to devices with that option on: turn on `enable_test_net_dcl` in the Matter Server add-on's configuration, set
+`ENABLE_TEST_NET_DCL=true` on a matterjs-server Docker container, or start a standalone server with
+`--enable-test-net-dcl`. Without it, Install fails with a message saying so. Test-net DCL also makes the server trust
+test certificates when commissioning, so you may want to turn it off again once the update is done. Once the
 file is stored, the Matter integration's own firmware entity offers the same version too (marked as a local file);
 either one installs it.
 

@@ -30,7 +30,8 @@ CDN_FOLDER = "https://cdn.aqara.com/cdn/opencloud-product/mainland/product-firmw
 DOWNLOAD_TIMEOUT_S = 300
 ENABLE_TEST_NET_HINT = (
     "The Matter server serves firmware files only with test-net DCL on: turn on enable_test_net_dcl in the "
-    "Matter Server add-on, or start the server with --enable-test-net-dcl"
+    "Matter Server add-on, set ENABLE_TEST_NET_DCL=true on a matterjs-server Docker container, or start the "
+    "server with --enable-test-net-dcl"
 )
 
 
