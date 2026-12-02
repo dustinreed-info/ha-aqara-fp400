@@ -1214,3 +1214,113 @@ async def test_firmware_archive_problems(
     with pytest.raises(HomeAssistantError, match="not the expected one"):
         await hass.services.async_call("update", "install", {"entity_id": FIRMWARE_ENTITY}, blocking=True)
     matter_client.upload_ota_file.assert_not_awaited()
+
+
+ADDON_ISSUE = "test_net_dcl_addon"
+MANUAL_ISSUE = "test_net_dcl_manual"
+
+
+def _addon_info(enabled: bool):
+    """What the Supervisor reports for the Matter Server add-on."""
+    from homeassistant.components.hassio import AddonInfo, AddonState
+
+    return AddonInfo(
+        available=True,
+        hostname="core-matter-server",
+        options={"enable_test_net_dcl": enabled, "matter_server_args": ["--vendorid", "65521"], "log_level": "info"},
+        state=AddonState.RUNNING,
+        update_available=False,
+        version="9.3.0",
+    )
+
+
+async def _fix_issue(hass: HomeAssistant, hass_client, issue_id: str) -> dict:
+    """Open the repair's fix flow and submit its confirmation, as the Repairs dashboard does."""
+    assert await async_setup_component(hass, "repairs", {})
+    client = await hass_client()
+    response = await client.post(
+        "/api/repairs/issues/fix", json={"handler": "aqara_fp400_matter", "issue_id": issue_id}
+    )
+    assert response.status == 200, await response.text()
+    data = await response.json()
+    assert data["step_id"] == "confirm"
+    response = await client.post(f"/api/repairs/issues/fix/{data['flow_id']}", json={})
+    return await response.json()
+
+
+async def test_test_net_repair_for_addon(
+    hass: HomeAssistant, aioclient_mock, matter_client: MagicMock, fp400, hass_client
+) -> None:
+    """With the add-on, offered firmware raises a repair whose fix turns the option on and restarts the add-on."""
+    from homeassistant.components.hassio import AddonError
+    from homeassistant.helpers import issue_registry as ir
+
+    issues = ir.async_get(hass)
+    matter_entry = hass.config_entries.async_entries("matter")[0]
+    hass.config_entries.async_update_entry(matter_entry, data={**matter_entry.data, "use_addon": True})
+    manager = MagicMock()
+    manager.async_get_addon_info = AsyncMock(return_value=_addon_info(enabled=False))
+    manager.async_set_addon_options = AsyncMock()
+    manager.async_restart_addon = AsyncMock()
+
+    with patch("custom_components.aqara_fp400_matter.repairs.get_addon_manager", return_value=manager):
+        # nothing to install: no repair, even with the option off
+        await _set_installed(hass, matter_client, fp400, 1200, "1.2.0.0")
+        await _check_for_firmware(hass)
+        assert issues.async_get_issue("aqara_fp400_matter", ADDON_ISSUE) is None
+
+        await _set_installed(hass, matter_client, fp400, 1196, "1.1.9.6")
+        await _check_for_firmware(hass)
+        issue = issues.async_get_issue("aqara_fp400_matter", ADDON_ISSUE)
+        assert issue is not None and issue.is_fixable
+        assert issue.learn_more_url.endswith("#turning-on-test-net-dcl")
+
+        # a Supervisor error aborts the fix and keeps the repair
+        manager.async_set_addon_options.side_effect = AddonError("Supervisor is busy")
+        result = await _fix_issue(hass, hass_client, ADDON_ISSUE)
+        assert result["type"] == "abort" and result["reason"] == "addon_error"
+        manager.async_restart_addon.assert_not_awaited()
+        assert issues.async_get_issue("aqara_fp400_matter", ADDON_ISSUE) is not None
+
+        # the fix keeps the other options (the vendor ID arguments!) and restarts the add-on
+        manager.async_set_addon_options.side_effect = None
+        result = await _fix_issue(hass, hass_client, ADDON_ISSUE)
+        assert result["type"] == "create_entry"
+        manager.async_set_addon_options.assert_awaited_with(
+            {"enable_test_net_dcl": True, "matter_server_args": ["--vendorid", "65521"], "log_level": "info"}
+        )
+        manager.async_restart_addon.assert_awaited_once()
+        assert issues.async_get_issue("aqara_fp400_matter", ADDON_ISSUE) is None
+
+        # with the option on, the repair stays away
+        manager.async_get_addon_info.return_value = _addon_info(enabled=True)
+        await _check_for_firmware(hass)
+        assert issues.async_get_issue("aqara_fp400_matter", ADDON_ISSUE) is None
+
+
+async def test_test_net_repair_without_addon(
+    hass: HomeAssistant, aioclient_mock, matter_client: MagicMock, fp400, fake_firmware
+) -> None:
+    """Any other server: a refused upload raises a repair that explains the setting; a good upload clears it."""
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import issue_registry as ir
+    from matter_server.common.errors import OtaUploadError
+
+    issues = ir.async_get(hass)
+    await _set_installed(hass, matter_client, fp400, 1196, "1.1.9.6")
+    await _push_attribute(hass, matter_client, fp400, "0/42/1", True)
+    await _check_for_firmware(hass)
+    assert issues.async_get_issue("aqara_fp400_matter", MANUAL_ISSUE) is None  # not known before trying
+
+    aioclient_mock.get(fake_firmware.url, content=FAKE_IMAGE)
+    matter_client.upload_ota_file = AsyncMock(side_effect=OtaUploadError("local images need test-net DCL"))
+    matter_client.update_node = AsyncMock()
+    with pytest.raises(HomeAssistantError, match="ENABLE_TEST_NET_DCL=true"):
+        await hass.services.async_call("update", "install", {"entity_id": FIRMWARE_ENTITY}, blocking=True)
+    issue = issues.async_get_issue("aqara_fp400_matter", MANUAL_ISSUE)
+    assert issue is not None and not issue.is_fixable
+    assert issues.async_get_issue("aqara_fp400_matter", ADDON_ISSUE) is None
+
+    matter_client.upload_ota_file = AsyncMock(return_value=_stored())
+    await hass.services.async_call("update", "install", {"entity_id": FIRMWARE_ENTITY}, blocking=True)
+    assert issues.async_get_issue("aqara_fp400_matter", MANUAL_ISSUE) is None

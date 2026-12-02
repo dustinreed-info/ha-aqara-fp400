@@ -2,8 +2,9 @@
   "domain": "aqara_fp400_matter",
   "name": "Aqara FP400 (Matter)",
   "after_dependencies": [
-    "http",
     "frontend",
+    "hassio",
+    "http",
     "lovelace"
   ],
   "codeowners": [

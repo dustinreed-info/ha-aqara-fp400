@@ -271,5 +271,25 @@
         }
       }
     }
+  },
+  "issues": {
+    "test_net_dcl_addon": {
+      "title": "Turn on test-net DCL to install FP400 firmware",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Turn on test-net DCL in the Matter Server add-on",
+            "description": "New firmware is available for your Aqara FP400. The Matter server only hands firmware files to devices when its test-net DCL option is on, and in the Matter Server add-on it is off.\n\nSubmit to turn on **enable_test_net_dcl** in the add-on and restart it. The add-on's other settings are kept. Your Matter devices are unavailable for about a minute while it restarts.\n\nWhile the option is on, the Matter server also trusts test certificates, and devices whose certification data does not match, when you pair new devices. You can turn it off again in the add-on's configuration after the update.\n\nThen press Install on the Firmware entity of the FP400 radar device. Firmware cannot be downgraded afterwards."
+          }
+        },
+        "abort": {
+          "addon_error": "Could not change the Matter Server add-on: {error}"
+        }
+      }
+    },
+    "test_net_dcl_manual": {
+      "title": "Turn on test-net DCL to install FP400 firmware",
+      "description": "The Matter server refused the FP400 firmware file: it only hands firmware files to devices when its test-net DCL option is on. Home Assistant cannot change that setting for this server, so turn it on where the server runs and restart the server:\n\n- **Docker (matterjs-server):** add `ENABLE_TEST_NET_DCL=true` to the container's environment.\n- **Command line:** start the server with `--enable-test-net-dcl`.\n- **Matter Server add-on:** turn on **enable_test_net_dcl** in the add-on's configuration.\n\nWhile the option is on, the server also trusts test certificates when you pair new devices. Then press Install on the Firmware entity of the FP400 radar device again. This message goes away after the next successful install."
+    }
   }
 }

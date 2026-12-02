@@ -28,6 +28,7 @@ from .const import (
 from .entity import FP400Entity
 from .firmware import FirmwareCatalog, async_install_firmware, parse_version
 from .node import FP400Node
+from .repairs import async_update_addon_issue
 
 # How often the community archive is checked for new firmware (also on "Check for updates").
 SCAN_INTERVAL = timedelta(hours=12)
@@ -85,10 +86,10 @@ class FirmwareUpdate(FP400Entity, UpdateEntity):
     @property
     def release_summary(self) -> str:
         """Where the image comes from and what to expect."""
-        found = " Found in the community Aqara Firmware Archive." if self._catalog.latest.from_archive else ""
+        found = " Listed by the community Aqara Firmware Archive." if self._catalog.latest.from_archive else ""
         return (
-            f"Downloaded from Aqara's CDN and installed through the Matter server.{found} The transfer over "
-            "Thread can take a while; keep the sensor powered until it has restarted."
+            f"From Aqara's CDN, installed through the Matter server.{found} Takes a while over Thread; keep the "
+            "sensor powered until it restarts. Firmware cannot be downgraded."
         )
 
     @property
@@ -106,8 +107,17 @@ class FirmwareUpdate(FP400Entity, UpdateEntity):
         return None
 
     async def async_update(self) -> None:
-        """Look for newer firmware in the community archive."""
+        """Look for newer firmware in the community archive; flag the add-on setting it would need."""
         await self._catalog.async_refresh()
+        self._catalog.offered[self.fp.node_id] = (
+            self.installed_version is not None and self.latest_version != self.installed_version
+        )
+        await async_update_addon_issue(self.hass, any(self._catalog.offered.values()))
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Forget this sensor's offer."""
+        await super().async_will_remove_from_hass()
+        self._catalog.offered.pop(self.fp.node_id, None)
 
     async def async_release_notes(self) -> str | None:
         """Aqara's release notes of the newest known firmware."""

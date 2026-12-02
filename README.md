@@ -35,6 +35,8 @@ any automations. Cards configured as `custom:aqara-fp400-zone-card` keep working
 ## Requirements
 
 - Home Assistant 2026.9 or newer with the Matter integration and the FP400 commissioned.
+- For firmware updates only: the OHF Matter Server 1.4.0 or newer with test-net DCL on (see
+  [Turning on test-net DCL](#turning-on-test-net-dcl)).
 - A Matter server that knows the FP400's vendor clusters: the [OHF Matter Server](https://github.com/matter-js/matterjs-server)
   1.5.0 or newer (it gained them in [#1079](https://github.com/matter-js/matterjs-server/pull/1079)). The Home
   Assistant Matter Server add-on has it from version 9.3.0. Reading works without it; zone commands and the position
@@ -96,27 +98,74 @@ just the radar *device* is refused while the FP400 is still on the Matter server
 ## Firmware updates
 
 Aqara does not publish FP400 firmware on the CSA DCL, so the Matter integration's own firmware entity always reports
-the sensor as up to date. `update.<name>_radar_firmware` fills that gap: it offers the newest FP400 Matter firmware
-it knows, downloads it from Aqara's CDN (no Aqara account needed), checks its size and checksum, stores it in the
-Matter server's OTA image store and starts the update there. The sensor then fetches the image over Matter like any other OTA update; the entity shows the download
-progress the device reports. Over Thread that takes a while, so keep the sensor powered until it has restarted.
+the sensor as up to date. `update.<name>_radar_firmware` fills that gap: it offers the newest FP400 Matter firmware it
+knows, downloads it from Aqara's CDN (no Aqara account needed), checks its size and checksum, stores it in the Matter
+server's OTA image store and starts the update there. The sensor then fetches the image over Matter like any other OTA
+update, and the entity shows the download progress the sensor reports. Over Thread that takes a while; keep the sensor
+powered until it has restarted. Nothing is installed until you press Install.
 
-It needs the OHF Matter Server 1.4.0 or newer with **test-net DCL enabled**, because the server only serves firmware
-files to devices with that option on: turn on `enable_test_net_dcl` in the Matter Server add-on's configuration, set
-`ENABLE_TEST_NET_DCL=true` on a matterjs-server Docker container, or start a standalone server with
-`--enable-test-net-dcl`. Without it, Install fails with a message saying so. Test-net DCL also makes the server trust
-test certificates when commissioning, so you may want to turn it off again once the update is done. Once the
-file is stored, the Matter integration's own firmware entity offers the same version too (marked as a local file);
-either one installs it.
+**Firmware cannot be downgraded.** The Matter server only installs a version newer than the one on the sensor, and the
+sensor only accepts newer ones, so there is no way back to an older version from Home Assistant.
 
-New firmware is found automatically. Aqara's CDN cannot be listed, so every 12 hours (and on *Check for updates*) the
-entity looks in the community
+It needs the OHF Matter Server 1.4.0 or newer with test-net DCL turned on (next section). Once a file is stored, the
+Matter integration's own firmware entity offers the same version too (marked as a local file); either one installs it.
+
+### Turning on test-net DCL
+
+The Matter server hands firmware files that did not come from the CSA DCL to devices only while its *test-net DCL*
+option is on. How to turn it on depends on how your Matter server runs:
+
+- **Matter Server add-on (Home Assistant OS):** when firmware is available and the option is off, a repair appears
+  under Settings → System → Repairs: *Turn on test-net DCL to install FP400 firmware*. Open it and submit: it turns on
+  `enable_test_net_dcl`, keeps the add-on's other settings (including `matter_server_args` such as `--vendorid`) and
+  restarts the add-on. Your Matter devices are unavailable for about a minute while it restarts. To do it by hand
+  instead: Settings → Add-ons → Matter Server → Configuration, turn on **Enable test-net DCL**, save and restart the
+  add-on.
+- **Docker (matterjs-server):** add the variable to the container and recreate it (`docker compose up -d <service>`):
+
+  ```yaml
+  services:
+    matter-server:
+      image: ghcr.io/matter-js/matterjs-server:stable
+      environment:
+        ENABLE_TEST_NET_DCL: "true"
+  ```
+
+  If the container gets its options as command-line arguments, add `--enable-test-net-dcl` there instead.
+- **Standalone server:** start it with `--enable-test-net-dcl`.
+
+Home Assistant cannot change the setting of a server that is not the add-on. If Install fails because the option is
+off, a repair lists the steps above; it goes away after the next successful install.
+
+What it changes: while the option is on, the Matter server also trusts test certificates, and devices whose
+certification data does not match, when you pair new devices. Devices that are already paired are not affected. It is
+only needed while installing firmware, so you can turn it off after an update and on again for the next one.
+
+To see which Matter server version you run: Settings → Devices & services → Matter → ⋮ → Download diagnostics, and look
+for `sdk_version` (for example `matter-server/1.6.1 (matter.js/…)`). For a Docker container,
+`docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' <container>` prints it.
+
+### How new firmware is found
+
+Aqara's CDN cannot be listed, so every 12 hours (and on *Check for updates*) the entity looks in the community
 [Aqara Firmware Archive](https://github.com/absent42/Aqara-Firmware-Archive/tree/main/Spatial%20Multi-Sensor%20FP400)
 (`aqara.matter.4447_8201`) for a newer version. It takes only the file name, size and MD5 from there; the file itself
 always comes from Aqara's CDN folder for the FP400 and must match both, and the file name must carry that model,
-version and MD5. The archive usually lists a release within a few days. When the archive cannot be reached, the
+version and MD5. Before the update starts, the Matter server's reading of the file must say it is the FP400 firmware
+of that version. The archive usually lists a release within a few days. When the archive cannot be reached, the
 built-in list in `firmware.py` (pinned to SHA-256; currently 1.2.0.0) is used. A sensor that already runs a newer
-version (for example from the Aqara app) is shown as up to date. Nothing is installed until you press Install.
+version (for example from the Aqara app) is shown as up to date.
+
+### Troubleshooting firmware updates
+
+| Message | What to do |
+|---|---|
+| *The Matter server did not take the firmware file … test-net DCL* | Turn on test-net DCL ([above](#turning-on-test-net-dcl)) and press Install again. |
+| *Installing firmware needs the OHF Matter Server 1.4.0 or newer* | Update the Matter server (add-on, or the `matterjs-server` image). |
+| *… is not ready to install updates* | The sensor reports that it cannot take an update right now (for example while it is busy or just restarted). Try again later. |
+| *The firmware … file from Aqara is not the expected one* | The download did not match the expected size or checksum; nothing was installed. Try again later. |
+| *Could not check the Aqara Firmware Archive* (log warning) | GitHub could not be reached or rate-limited the check. The built-in firmware stays on offer; the check retries every 12 hours. |
+| *… the firmware update did not start* | The Matter server refused to start the update, for example because the sensor already runs that version or is offline. |
 
 ## Services
 

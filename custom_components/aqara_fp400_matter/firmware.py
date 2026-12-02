@@ -30,6 +30,7 @@ from matter_server.common.errors import OtaUploadError
 
 from .const import LOGGER, PRODUCT_ID_FP400, VENDOR_ID
 from .node import FP400Node
+from .repairs import async_report_upload_refused, clear_upload_refused
 
 MODEL = "aqara.matter.4447_8201"  # Aqara's model id of the FP400 in Matter mode
 CDN_FOLDER = f"https://cdn.aqara.com/cdn/opencloud-product/mainland/product-firmware/prd/{MODEL}/"
@@ -151,6 +152,7 @@ class FirmwareCatalog:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self.discovered: Firmware | None = None
+        self.offered: dict[int, bool] = {}  # node id -> an update is offered to that sensor
         self._check: asyncio.Task[None] | None = None
         self._failing = False
 
@@ -255,11 +257,13 @@ async def async_install_firmware(hass: HomeAssistant, fp: FP400Node, firmware: F
     except ServerVersionTooOld as err:
         raise HomeAssistantError("Installing firmware needs the OHF Matter Server 1.4.0 or newer") from err
     except OtaUploadError as err:
+        await async_report_upload_refused(hass)
         raise HomeAssistantError(
             f"The Matter server did not take the firmware file ({err}). {ENABLE_TEST_NET_HINT}"
         ) from err
     except Exception as err:
         raise HomeAssistantError(f"{fp.name}: storing the firmware in the Matter server failed: {err}") from err
+    clear_upload_refused(hass)
     if (stored.vid, stored.pid, stored.software_version_string) != (VENDOR_ID, PRODUCT_ID_FP400, firmware.version):
         raise HomeAssistantError(
             f"The Matter server read the file as vendor {stored.vid:#06x}, product {stored.pid:#06x}, version "
